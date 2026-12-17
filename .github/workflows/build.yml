@@ -1,13 +1,20 @@
 name: Build ESP.dylib
 
 # ============================================================
-#  ОДИН файл делает всё: распаковывает zip из корня репозитория
-#  и собирает ESP.dylib. Никаких цепочек "workflow 1 -> workflow 2",
-#  никаких авто-коммитов обратно в репозиторий (из-за них прошлый
-#  прогон мог отменяться в очереди).
+#  v5 — фикс линковщика.
 #
-#  Запуск: Actions -> Build ESP.dylib -> Run workflow (ветка main)
-#  Результат: внизу прогона Artifacts -> ESP.dylib
+#  Что падало в v4:
+#    ld: Shared cache eligible dylibs cannot use '-undefined dynamic_lookup' or '-U'
+#    clang++: error: linker command failed with exit code 1
+#
+#  Код и SDK были ни при чём — всё скомпилировалось (600+ файлов SDK),
+#  упал ровно один шаг: линковка. Новый ld из Xcode 16 запрещает
+#  -undefined dynamic_lookup для dylib, попадающих в dyld shared cache.
+#
+#  Что делает v5:
+#    1) добавляет -Wl,-not_for_dyld_shared_cache (ровно то, что советует сам ld)
+#    2) если линковщик всё равно недоволен — авто-повтор без dynamic_lookup
+#    3) чинит путь к GNU make на intel-раннере (/usr/local, а не /opt/homebrew)
 # ============================================================
 
 on:
@@ -26,9 +33,6 @@ env:
   SDK_NAME: iPhoneOS16.5.sdk
 
 jobs:
-  # Быстрый джоб на ubuntu. Стартует за секунды и печатает контекст запуска.
-  # Если он зелёный, а build "Cancelled after 0s" — значит Actions живы,
-  # а проблема в macOS-раннере/минутах, и это сразу видно.
   ping:
     name: ping
     runs-on: ubuntu-latest
@@ -44,14 +48,11 @@ jobs:
           echo "sha:       $GITHUB_SHA"
           echo "repo:      $GITHUB_REPOSITORY"
           echo "workflow:  $GITHUB_WORKFLOW"
-          echo "actor:     $GITHUB_ACTOR"
           echo "run_id:    $GITHUB_RUN_ID"
-          echo "attempt:   $GITHUB_RUN_ATTEMPT"
           if [ "$GITHUB_EVENT_NAME" = "pull_request" ] || [ "$GITHUB_EVENT_NAME" = "pull_request_target" ]; then
-            echo "::error::Запущено из pull request. Сборку нужно запускать из main через Run workflow."
+            echo "::error::Запущено из pull request. Сборку запускать из main через Run workflow."
             exit 1
           fi
-          echo "ubuntu-раннер отработал => очередь Actions жива"
           echo ">> .github/workflows:"
           ls -1 .github/workflows 2>/dev/null || echo "нет папки"
           echo ">> zip в корне:"
@@ -61,18 +62,20 @@ jobs:
     name: build
     needs: ping
     runs-on: macos-15-intel
-    timeout-minutes: 60
+    timeout-minutes: 90
 
     steps:
       - name: Preflight
         run: |
           echo ">> event: $GITHUB_EVENT_NAME  ref: $GITHUB_REF  sha: $GITHUB_SHA"
-          echo ">> runner: $(uname -a)"
+          echo ">> runner: $(uname -m)"
           sw_vers
           echo ">> xcode:"; xcodebuild -version
-          echo ">> free space:"; df -h / | tail -n 1
+          echo ">> ld:"; ld -v 2>&1 | head -n 2
+          echo ">> clang:"; clang --version | head -n 2
+          echo ">> brew prefix:"; brew --prefix
           echo ">> make:"; make --version | head -n 1
-          echo ">> python:"; python3 -V
+          echo ">> free space:"; df -h / | tail -n 1
 
       - name: Checkout
         uses: actions/checkout@v4
@@ -104,7 +107,7 @@ jobs:
               sys.exit(0)
 
           if not zips:
-              print("::error::В корне нет .zip и папка src/ пустая. Загрузи архив с исходниками (Add file -> Upload files).")
+              print("::error::В корне нет .zip и папка src/ пустая. Загрузи архив с исходниками.")
               sys.exit(1)
 
           total = 0
@@ -153,29 +156,29 @@ jobs:
 
           mm = sorted(str(p) for p in pathlib.Path(OUT).rglob("*.mm"))
           if not mm:
-              print("::error::В src/ нет ни одного .mm — архив не содержит исходников (菜单.mm).")
+              print("::error::В src/ нет ни одного .mm — архив не содержит исходников.")
               sys.exit(1)
 
           print("extracted %d files, .mm found: %d" % (total, len(mm)))
-          for p in mm[:20]:
-              print("  %s" % p)
           PY
-
-          echo ">> итог:"
           find src -type f | wc -l
 
       - name: Install tools (ldid, GNU make)
         run: |
+          set -e
+          BREW_PREFIX="$(brew --prefix)"
           brew install ldid make || true
-          echo "/opt/homebrew/opt/make/libexec/gnubin" >> $GITHUB_PATH
-          echo "$THEOS/bin" >> $GITHUB_PATH
+          if [ -d "$BREW_PREFIX/opt/make/libexec/gnubin" ]; then
+            echo "$BREW_PREFIX/opt/make/libexec/gnubin" >> "$GITHUB_PATH"
+          fi
+          echo "$THEOS/bin" >> "$GITHUB_PATH"
 
       - name: Cache Theos
         id: cache-theos
         uses: actions/cache@v4
         with:
           path: ${{ env.THEOS }}
-          key: theos-${{ runner.os }}-${{ env.SDK_NAME }}-v1
+          key: theos-${{ runner.os }}-${{ env.SDK_NAME }}-v2
 
       - name: Setup Theos + iOS SDK
         run: |
@@ -200,7 +203,6 @@ jobs:
           set -e
           cd "$SRC"
 
-          # родной Makefile проекта собирает tweak/.deb -> уводим в сторону
           if [ -f Makefile ] && [ ! -f Makefile.theos-deb ]; then
             mv Makefile Makefile.theos-deb
           fi
@@ -238,22 +240,101 @@ jobs:
 
           ESP_OBJCFLAGS = $(INC) -fobjc-arc -w
 
-          ESP_LDFLAGS = -Wl,-undefined,dynamic_lookup -Wl,-dead_strip_dylibs
+          # -not_for_dyld_shared_cache -> dylib не претендует на dyld shared cache,
+          # поэтому ld разрешает -undefined dynamic_lookup (символы хоста ищутся
+          # при загрузке в процесс игры). Без этого флага Xcode 16 рушит линковку.
+          ESP_LDFLAGS = -Wl,-not_for_dyld_shared_cache \
+                        -Wl,-undefined,dynamic_lookup \
+                        -Wl,-dead_strip_dylibs
 
           include $(THEOS_MAKE_PATH)/library.mk
           MK
 
           echo ">> Makefile готов:"
-          head -n 12 Makefile
+          sed -n '1,14p' Makefile
 
       - name: Build
         run: |
           set -o pipefail
           cd "$SRC"
           export THEOS="$THEOS"
-          export PATH="/opt/homebrew/opt/make/libexec/gnubin:$PATH"
-          make clean >/dev/null 2>&1 || true
-          make -j"$(sysctl -n hw.ncpu)" 2>&1 | tee /tmp/build.log
+          BREW_PREFIX="$(brew --prefix)"
+          export PATH="$BREW_PREFIX/opt/make/libexec/gnubin:$PATH"
+          MAKE_BIN="$(command -v gmake || command -v make)"
+          echo ">> make: $MAKE_BIN"
+          JOBS="$(sysctl -n hw.ncpu)"
+          echo ">> jobs: $JOBS"
+
+          # переписывает блок ESP_LDFLAGS целиком (без риска порвать переносы строк)
+          set_ldflags() {
+            python3 - "$1" <<'PY'
+          import sys
+          new = sys.argv[1]
+          lines = open("Makefile").read().split("\n")
+          out, i, done = [], 0, False
+          while i < len(lines):
+              if lines[i].lstrip().startswith("ESP_LDFLAGS"):
+                  j = i
+                  while j < len(lines) and lines[j].rstrip().endswith("\\"):
+                      j += 1
+                  out.append("ESP_LDFLAGS = " + new)
+                  i = j + 1
+                  done = True
+                  continue
+              out.append(lines[i])
+              i += 1
+          if not done:
+              out.append("ESP_LDFLAGS = " + new)
+          open("Makefile", "w").write("\n".join(out))
+          print("ESP_LDFLAGS =", new)
+          PY
+          }
+
+          run_build() {
+            set +e
+            "$MAKE_BIN" clean >/dev/null 2>&1
+            "$MAKE_BIN" -j"$JOBS" 2>&1 | tee /tmp/build.log
+            rc=${PIPESTATUS[0]}
+            set -e
+            return $rc
+          }
+
+          for attempt in 1 2 3 4 5; do
+            echo ">> попытка $attempt"
+            if run_build; then
+              echo ">> OK: сборка прошла (попытка $attempt)"
+              exit 0
+            fi
+            echo ">> попытка $attempt упала, смотрю причину"
+
+            fixed=0
+            if grep -qE "unknown (argument|option): -not_for_dyld_shared_cache|unrecognized option '-not_for_dyld_shared_cache'" /tmp/build.log; then
+              echo ">> этот ld не знает -not_for_dyld_shared_cache — убираю флаг"
+              set_ldflags "-Wl,-undefined,dynamic_lookup -Wl,-dead_strip_dylibs"
+              fixed=1
+            elif grep -q "Shared cache eligible" /tmp/build.log; then
+              if grep -q "dynamic_lookup" Makefile; then
+                echo ">> ld запрещает dynamic_lookup — убираю его, символы должны найтись внутри dylib"
+                if grep -q "not_for_dyld_shared_cache" Makefile; then
+                  set_ldflags "-Wl,-not_for_dyld_shared_cache -Wl,-dead_strip_dylibs"
+                else
+                  set_ldflags "-Wl,-dead_strip_dylibs"
+                fi
+                fixed=1
+              fi
+            fi
+
+            if [ "$fixed" -eq 0 ]; then
+              echo ">> известных авто-фиксов больше нет — останавливаюсь"
+              break
+            fi
+            echo "--- Makefile после правки:"
+            grep -n "ESP_LDFLAGS" Makefile || true
+          done
+
+          echo ">> Сборка упала. Ошибки:"
+          grep -nE "error:|fatal error:|undefined symbol|Error [0-9]" /tmp/build.log | head -n 60 || true
+          exit 1
 
       - name: Show errors
         if: failure()
@@ -262,10 +343,9 @@ jobs:
             echo "### Ошибки сборки"
             echo ""
             echo '```'
-            grep -nE "error:|fatal error:|Error [0-9]" /tmp/build.log | head -n 40 || echo "строк error: нет — смотри полный лог в артефакте build-log"
+            grep -nE "error:|fatal error:|undefined symbol|Error [0-9]" /tmp/build.log | head -n 60 || echo "строк error: нет — смотри полный лог в артефакте build-log"
             echo '```'
           } >> $GITHUB_STEP_SUMMARY
-          grep -nE "error:|fatal error:" /tmp/build.log | head -n 40 || true
 
       - name: Save build log
         if: always()
@@ -282,7 +362,7 @@ jobs:
           DYLIB=$(find .theos -type f -name "*.dylib" -exec ls -S {} + 2>/dev/null | head -n 1)
           if [ -z "$DYLIB" ]; then
             echo "::error::Сборка прошла, но .dylib не найден в .theos/"
-            find .theos -maxdepth 3 -type f | head -n 50
+            find .theos -maxdepth 4 -type f | head -n 50
             exit 1
           fi
           echo ">> built: $DYLIB"
@@ -293,7 +373,11 @@ jobs:
           ldid -S ESP.dylib || true
 
           echo "== file =="; file ESP.dylib
+          echo "== size =="; ls -lh ESP.dylib
           echo "== dependencies =="; otool -L ESP.dylib
+          echo "== undefined symbols (count) =="; nm -u ESP.dylib | wc -l
+          echo "== MSHook/Dobby =="; nm -u ESP.dylib | grep -iE "MSHook|DobbyHook" || echo "нет"
+          echo "== dyld flags =="; otool -l ESP.dylib | grep -A4 "LC_BUILD_VERSION" || true
 
           if otool -L ESP.dylib | grep -qiE "substrate|ellekit|/var/jb|CydiaSubstrate"; then
             echo "::error::В dylib попали зависимости джейлбрейка — на безджейлбрейке она не загрузится."
