@@ -2,6 +2,7 @@
 #include "ESP/imgui/imgui_toggle.h"
 #import "菜单.h"
 #import "ESP/mahoa.h"
+#include "ESP/Offsets_470.h"
 #include "sys/mman.h"
 #include "ESP/Tools.h"
 #import <AVFoundation/AVFoundation.h>
@@ -3054,33 +3055,80 @@ string encryptDecrypt(string toEncrypt) {
 kaddr getRealOffset(kaddr offset){
     return (unsigned long)Get_module_base()+offset;
 }
+// ---------------------------------------------------------------------------
+//  Оффсеты 4.7.0 — единая точка правки: ESP/Offsets_470.h
+// ---------------------------------------------------------------------------
+// 1 = искать мир напрямую по GWorld-адресу, 0 = старый перебор UEngine.
+// Оставил 0: текущий перебор у тебя рабочий, адресный путь включается по желанию.
+#define HMOOD_USE_GWORLD_OFFSET 0
+
+static int gHMOODRegion = -1;
+
+static const HMOODOffsets *HMOODCurrentOffsets() {
+    if (gHMOODRegion < 0) {
+        NSDictionary *infoDictionary = [[NSBundle mainBundle] infoDictionary];
+        NSString *BundID = [infoDictionary objectForKey:@"CFBundleIdentifier"];
+        gHMOODRegion = HMOODRegionFromBundle(BundID ? [BundID UTF8String] : NULL);
+    }
+    return HMOODOffsetsForRegion(gHMOODRegion);
+}
+
+// Безопасное чтение указателя: на битом адресе не падаем, а возвращаем false.
+static bool HMOODReadPtr(uintptr_t addr, uintptr_t *out) {
+    if (!out || !IsValidAddress(addr)) return false;
+    uintptr_t value = 0;
+    vm_size_t got = 0;
+    kern_return_t err = vm_read_overwrite(mach_task_self(), (vm_address_t) addr,
+                                         sizeof(uintptr_t), (vm_address_t) &value, &got);
+    if (err != KERN_SUCCESS || got != sizeof(uintptr_t)) return false;
+    if (!IsValidAddress(value)) return false;
+    *out = value;
+    return true;
+}
+
+// Что за страница по адресу: 1 = код, 0 = данные, -1 = определить не смогли.
+// Нужно, когда в дампе дают один адрес GNames без пометки: функция это или слот.
+static int HMOODPageKind(uintptr_t addr) {
+    if (!IsValidAddress(addr)) return 0;
+    vm_address_t region = (vm_address_t) addr;
+    vm_size_t size = 0;
+    vm_region_basic_info_data_64_t info;
+    mach_msg_type_number_t count = VM_REGION_BASIC_INFO_COUNT_64;
+    mach_port_t object = MACH_PORT_NULL;
+    kern_return_t kr = vm_region_64(mach_task_self(), &region, &size, VM_REGION_BASIC_INFO_64,
+                                    (vm_region_info_t) &info, &count, &object);
+    if (object != MACH_PORT_NULL) mach_port_deallocate(mach_task_self(), object);
+    if (kr != KERN_SUCCESS) return -1;                     // не знаем — не гадаем
+    return (info.protection & VM_PROT_EXECUTE) ? 1 : 0;
+}
+
+// Мир напрямую по GWorld-адресу (нужен только при HMOOD_USE_GWORLD_OFFSET).
+static UWorld *HMOODWorldByOffset() {
+    const HMOODOffsets *o = HMOODCurrentOffsets();
+    if (!o || !o->gWorldData) return NULL;
+    uintptr_t world = 0;
+    if (!HMOODReadPtr(Get_module_base() + o->gWorldData, &world)) return NULL;
+    return (UWorld *) world;
+}
+
 //GUObjectArray
 long obbbbl() {
-
-    NSDictionary *infoDictionary = [[NSBundle mainBundle] infoDictionary];//guobject
-      NSString *BundID = [infoDictionary objectForKey:@"CFBundleIdentifier"];
-    if([BundID containsString:@"ig"]){
-        return getRealOffset(0x10A066520);
-    }
-    if([BundID containsString:@"kr"]){
-        return getRealOffset(0x10AB86B98);
-    }
-    if([BundID containsString:@"rekoo"]){
-        return getRealOffset(0x10A23DBA0);
-    }
-    if([BundID containsString:@"vn"]){
-        return getRealOffset(0x10A692D18);
-    }
-    if([BundID containsString:@"imobile"]){
-        return getRealOffset(0x108D74328);
-    }  
-    return false;
+    const HMOODOffsets *o = HMOODCurrentOffsets();
+    if (!o || !o->guObjectArray) return 0;
+    return (long) getRealOffset(o->guObjectArray);
 };
+
 UWorld *GEWorld;
 int GWorldNum = 0;
 TUObjectArray gobjects;
 UWorld *GetFullWorld()
 {
+#if HMOOD_USE_GWORLD_OFFSET
+    {
+        UWorld *fastWorld = HMOODWorldByOffset();
+        if (fastWorld) return fastWorld;
+    }
+#endif
     if(GWorldNum == 0) {
         gobjects = UObject::GUObjectArray->ObjObjects;
         for (int i=0; i< gobjects.Num(); i++)
@@ -3120,24 +3168,31 @@ UWorld *GetFullWorld()
 //GNames_Fun
 
 TNameEntryArray *GetGNames() {
-    NSDictionary *infoDictionary = [[NSBundle mainBundle] infoDictionary];
-      NSString *BundID = [infoDictionary objectForKey:@"CFBundleIdentifier"];
-    if([BundID containsString:@"ig"]){
-        return ((TNameEntryArray *(*)()) ((unsigned long)Get_module_base() +0x1045AA3E8))();
+    const HMOODOffsets *o = HMOODCurrentOffsets();
+    if (!o) return 0;
+
+    uintptr_t fnAddr   = o->gNameFunction ? (Get_module_base() + o->gNameFunction) : 0;
+    uintptr_t dataAddr = o->gNameData     ? (Get_module_base() + o->gNameData)     : 0;
+
+    // В дампе иногда дают один адрес GNames без пометки. Переключаемся на
+    // чтение указателя только если точно видно, что страница НЕ исполняемая.
+    if (fnAddr && !dataAddr && HMOODPageKind(fnAddr) == 0) {
+        dataAddr = fnAddr;
+        fnAddr = 0;
     }
-    if([BundID containsString:@"kr"]){
-        return ((TNameEntryArray *(*)()) ((unsigned long)Get_module_base() +0x105301C24))();
+
+    TNameEntryArray *names = 0;
+    if (fnAddr) {
+        names = ((TNameEntryArray *(*)()) fnAddr)();
     }
-    if([BundID containsString:@"rekoo"]){
-        return ((TNameEntryArray *(*)()) ((unsigned long)Get_module_base() +0x104742830))();
+    // запасной путь / основной для дампов без функции: глобальный указатель
+    if (!names && dataAddr) {
+        uintptr_t raw = 0;
+        if (HMOODReadPtr(dataAddr, &raw)) {
+            names = (TNameEntryArray *) raw;
+        }
     }
-    if([BundID containsString:@"vn"]){
-        return ((TNameEntryArray *(*)()) ((unsigned long)Get_module_base() +0x104FD0B5C))();
-    }
-    if([BundID containsString:@"imobile"]){
-        return ((TNameEntryArray *(*)()) ((unsigned long)Get_module_base() +0x104444134))();
-    }
-    return 0;
+    return names;
 }
 
 
