@@ -17,15 +17,6 @@ on:
       - main
       - master
 
-# ВАЖНО (фикс v3): pull_request отключён намеренно.
-# Если workflow висит на pull_request — при пуше в ветку с открытым PR
-# GitHub поднимает сразу два прогона (push + pull_request), и при общей
-# группе concurrency один из них убивается в очереди: "Cancelled after 0s",
-# ни одного шага не выполняется. Здесь группа уникальна на прогон.
-concurrency:
-  group: esp-build-${{ github.run_id }}
-  cancel-in-progress: false
-
 permissions:
   contents: read
 
@@ -69,7 +60,7 @@ jobs:
   build:
     name: build
     needs: ping
-    runs-on: macos-14
+    runs-on: macos-15-intel
     timeout-minutes: 60
 
     steps:
