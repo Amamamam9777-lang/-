@@ -1,0 +1,9 @@
+Package: com.snow.pubg
+Name: 七月
+Depends: mobilesubstrate, preferenceloader
+Version: 3.6.1
+Architecture: iphoneos-arm
+Description: PUBG 3.6.0
+Maintainer: 七月
+Author: TG:@IOSTS777
+Section: Tweaks
