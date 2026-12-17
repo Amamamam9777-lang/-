@@ -1,1 +1,105 @@
-b
+name: 1 - Unpack source zip
+
+# Что делает:
+#   берёт CHINESEVIP.zip из корня репозитория,
+#   распаковывает его в папку src/ (лишний верхний каталог срезается,
+#   .DS_Store и мусор от Windows выбрасываются),
+#   коммитит результат обратно в репозиторий.
+#
+# После этого автоматически стартует "2 - Build ESP.dylib".
+
+on:
+  push:
+    paths:
+      - "*.zip"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  unpack:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Extract zip into src/
+        run: |
+          set -e
+          ZIPS=$(ls -1 *.zip 2>/dev/null || true)
+          if [ -z "$ZIPS" ]; then
+            echo "::error::В корне репозитория нет .zip. Загрузи архив с исходниками (Add file -> Upload files)."
+            exit 1
+          fi
+
+          rm -rf src
+          mkdir -p src
+
+          python3 - $ZIPS <<'PY'
+          import os, shutil, sys, zipfile
+
+          out = "src"
+
+          def real_name(info):
+              n = info.filename
+              # zip без UTF-8 флага -> имена лежат в CP437/байтах utf-8
+              if not (info.flag_bits & 0x800):
+                  try:
+                      n = n.encode("cp437").decode("utf-8")
+                  except Exception:
+                      pass
+              return n.replace("\\", "/")
+
+          junk = (".DS_Store", "Zone.Identifier", "Thumbs.db", "desktop.ini")
+          total = 0
+
+          for zp in sys.argv[1:]:
+              with zipfile.ZipFile(zp) as z:
+                  infos = z.infolist()
+                  roots = {real_name(i).split("/")[0] for i in infos if real_name(i).strip()}
+                  strip = roots.pop() if len(roots) == 1 else ""
+                  print(f"{zp}: common root = {strip!r}")
+                  for info in infos:
+                      name = real_name(info)
+                      if strip:
+                          if not name.startswith(strip + "/"):
+                              continue
+                          name = name[len(strip) + 1:]
+                      if not name or name.endswith("/"):
+                          continue
+                      if any(j in os.path.basename(name) for j in junk):
+                          continue
+                      dest = os.path.join(out, name)
+                      os.makedirs(os.path.dirname(dest) or out, exist_ok=True)
+                      with z.open(info) as s, open(dest, "wb") as d:
+                          shutil.copyfileobj(s, d)
+                      total += 1
+
+          print(f"extracted {total} files")
+          PY
+
+          echo "### src/ после распаковки" >> $GITHUB_STEP_SUMMARY
+          echo '```' >> $GITHUB_STEP_SUMMARY
+          ls -la src | head -n 30 >> $GITHUB_STEP_SUMMARY
+          echo '```' >> $GITHUB_STEP_SUMMARY
+
+          test -n "$(ls -1 src/*.mm 2>/dev/null)" || {
+            echo "::error::В src/ нет ни одного .mm — проверь, что архив содержит 菜单.mm."
+            exit 1
+          }
+
+      - name: Commit extracted sources
+        run: |
+          set -e
+          git config user.name  "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add -A src
+          if git diff --cached --quiet; then
+            echo "изменений нет — src/ уже совпадает с архивом"
+            exit 0
+          fi
+          git commit -m "Extract sources from zip"
+          git push
