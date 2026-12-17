@@ -1,5 +1,5 @@
 
-name: Extract ZIP Into Repository
+name: Extract ZIP Into src
 
 on:
   workflow_dispatch:
@@ -17,14 +17,17 @@ jobs:
         with:
           token: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: Extract ZIP files
+      - name: Extract ZIP files into src
         shell: bash
         run: |
           set -e
 
+          mkdir -p src
+
           mapfile -d '' ZIP_FILES < <(
             find . -type f -iname "*.zip" \
-              -not -path "./.git/*" -print0
+              -not -path "./.git/*" \
+              -not -path "./src/*" -print0
           )
 
           if [ ${#ZIP_FILES[@]} -eq 0 ]; then
@@ -34,23 +37,22 @@ jobs:
 
           for ZIP in "${ZIP_FILES[@]}"; do
             echo "Extracting: $ZIP"
-            unzip -o "$ZIP" -d .
+            unzip -o "$ZIP" -d src/
           done
 
           echo "Extraction completed!"
 
-      - name: Commit extracted files
+      - name: Commit and Push
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
 
-          git add -A
+          git add src/
 
           if git diff --cached --quiet; then
             echo "No changes to commit."
             exit 0
           fi
 
-          git commit -m "Extract ZIP files"
-
+          git commit -m "Extract ZIP into src"
           git push origin HEAD:${GITHUB_REF_NAME}
