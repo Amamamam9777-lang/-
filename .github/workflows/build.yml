@@ -1,0 +1,283 @@
+name: Build ESP.dylib
+
+# ============================================================
+#  ОДИН файл делает всё: распаковывает zip из корня репозитория
+#  и собирает ESP.dylib. Никаких цепочек "workflow 1 -> workflow 2",
+#  никаких авто-коммитов обратно в репозиторий (из-за них прошлый
+#  прогон мог отменяться в очереди).
+#
+#  Запуск: Actions -> Build ESP.dylib -> Run workflow (ветка main)
+#  Результат: внизу прогона Artifacts -> ESP.dylib
+# ============================================================
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - main
+      - master
+      - build
+
+# уникальная группа на каждый прогон => GitHub не может отменить
+# этот прогон из-за другого запуска того же workflow
+concurrency:
+  group: esp-build-${{ github.run_id }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+env:
+  THEOS: ${{ github.workspace }}/theos
+  SRC: src
+  SDK_NAME: iPhoneOS16.5.sdk
+
+jobs:
+  build:
+    name: build
+    runs-on: macos-14
+    timeout-minutes: 60
+
+    steps:
+      - name: Preflight
+        run: |
+          echo ">> runner: $(uname -a)"
+          sw_vers
+          echo ">> xcode:"; xcodebuild -version
+          echo ">> free space:"; df -h / | tail -n 1
+          echo ">> make:"; make --version | head -n 1
+          echo ">> python:"; python3 -V
+
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Unpack sources (zip -> src/)
+        run: |
+          set -e
+          python3 - <<'PY'
+          import os, shutil, sys, zipfile, pathlib
+
+          OUT = "src"
+          JUNK_NAMES = {".DS_Store", "Thumbs.db", "desktop.ini", "__MACOSX"}
+          JUNK_SUFFIX = (".Identifier",)
+
+          def real_name(info):
+              n = info.filename
+              if not (info.flag_bits & 0x800):
+                  try:
+                      n = n.encode("cp437").decode("utf-8")
+                  except Exception:
+                      pass
+              return n.replace("\\", "/")
+
+          have = sorted(str(p) for p in pathlib.Path(OUT).rglob("*.mm")) if pathlib.Path(OUT).is_dir() else []
+          zips = sorted(p for p in pathlib.Path(".").glob("*.zip") if p.is_file())
+
+          if have:
+              print("src/ уже содержит %d .mm — беру как есть" % len(have))
+              sys.exit(0)
+
+          if not zips:
+              print("::error::В корне нет .zip и папка src/ пустая. Загрузи архив с исходниками (Add file -> Upload files).")
+              sys.exit(1)
+
+          total = 0
+          for zp in zips:
+              with zipfile.ZipFile(zp) as z:
+                  infos = [i for i in z.infolist() if real_name(i).strip()]
+                  pairs = [(i, real_name(i)) for i in infos]
+                  names = [n for _, n in pairs]
+
+                  roots = {n.split("/")[0] for n in names}
+                  strip = ""
+                  if len(roots) == 1:
+                      root = next(iter(roots))
+                      if all(n == root or n.startswith(root + "/") for n in names):
+                          strip = root
+
+                  print("%s: entries=%d, common root=%r" % (zp.name, len(infos), strip))
+
+                  for info, name in pairs:
+                      if strip:
+                          if name == strip:
+                              continue
+                          name = name[len(strip) + 1:]
+
+                      parts = [p for p in name.split("/") if p not in ("", ".")]
+                      if not parts or name.endswith("/"):
+                          continue
+                      if any(p == ".." for p in parts):
+                          print("::warning::пропускаю небезопасный путь: %s" % name)
+                          continue
+                      if any(p in JUNK_NAMES or p.endswith(JUNK_SUFFIX) for p in parts):
+                          continue
+
+                      dest = os.path.join(OUT, *parts)
+                      os.makedirs(os.path.dirname(dest), exist_ok=True)
+                      with z.open(info) as src, open(dest, "wb") as dst:
+                          shutil.copyfileobj(src, dst)
+
+                      mode = (info.external_attr >> 16) & 0o777
+                      if mode:
+                          try:
+                              os.chmod(dest, mode | 0o600)
+                          except Exception:
+                              pass
+                      total += 1
+
+          mm = sorted(str(p) for p in pathlib.Path(OUT).rglob("*.mm"))
+          if not mm:
+              print("::error::В src/ нет ни одного .mm — архив не содержит исходников (菜单.mm).")
+              sys.exit(1)
+
+          print("extracted %d files, .mm found: %d" % (total, len(mm)))
+          for p in mm[:20]:
+              print("  %s" % p)
+          PY
+
+          echo ">> итог:"
+          find "$SRC" -type f | wc -l
+
+      - name: Install tools (ldid, GNU make)
+        run: |
+          brew install ldid make || true
+          echo "/opt/homebrew/opt/make/libexec/gnubin" >> $GITHUB_PATH
+          echo "$THEOS/bin" >> $GITHUB_PATH
+
+      - name: Cache Theos
+        id: cache-theos
+        uses: actions/cache@v4
+        with:
+          path: ${{ env.THEOS }}
+          key: theos-${{ runner.os }}-${{ env.SDK_NAME }}-v1
+
+      - name: Setup Theos + iOS SDK
+        run: |
+          set -e
+          if [ ! -f "$THEOS/makefiles/common.mk" ]; then
+            echo ">> cloning theos"
+            rm -rf "$THEOS"
+            git clone --recursive --depth 1 https://github.com/theos/theos.git "$THEOS"
+          fi
+          mkdir -p "$THEOS/sdks"
+          if [ ! -d "$THEOS/sdks/$SDK_NAME" ]; then
+            echo ">> downloading $SDK_NAME"
+            rm -rf /tmp/sdks
+            git clone --depth 1 --filter=blob:none --sparse https://github.com/theos/sdks /tmp/sdks
+            git -C /tmp/sdks sparse-checkout set "$SDK_NAME"
+            cp -R "/tmp/sdks/$SDK_NAME" "$THEOS/sdks/"
+          fi
+          ls "$THEOS/sdks"
+
+      - name: Prepare dylib Makefile
+        run: |
+          set -e
+          cd "$SRC"
+
+          # родной Makefile проекта собирает tweak/.deb -> уводим в сторону
+          if [ -f Makefile ] && [ ! -f Makefile.theos-deb ]; then
+            mv Makefile Makefile.theos-deb
+          fi
+
+          cat > Makefile <<'MK'
+          # CHINESEVIP - CI Makefile (plain dylib, no jailbreak)
+          TARGET = iphone:clang:16.5:14.0
+          ARCHS  = arm64
+
+          include $(THEOS)/makefiles/common.mk
+
+          LIBRARY_NAME = ESP
+
+          P = $(THEOS_PROJECT_DIR)
+
+          INC = -I$(P) -I$(P)/ESP -I$(P)/ESP/imgui -I$(P)/SDK
+
+          ESP_FILES = $(wildcard $(P)/*.mm) \
+                      $(wildcard $(P)/ESP/*.mm) \
+                      $(wildcard $(P)/ESP/*.cpp) \
+                      $(wildcard $(P)/ESP/imgui/*.cpp) \
+                      $(wildcard $(P)/ESP/imgui/*.mm) \
+                      $(wildcard $(P)/SDK/*.cpp)
+
+          ESP_FRAMEWORKS = IOKit UIKit Foundation Security QuartzCore CoreGraphics \
+                           CoreText AVFoundation Accelerate GLKit SystemConfiguration \
+                           GameController Metal MetalKit CoreTelephony
+
+          ESP_CFLAGS = $(INC) -fobjc-arc -w -DNDEBUG \
+                       -Wno-deprecated-declarations -Wno-unused-variable \
+                       -Wno-unused-value -Wno-nullability-completeness \
+                       -Wno-incompatible-pointer-types
+
+          ESP_CCFLAGS = $(INC) -std=c++17 -w -DNDEBUG -fexceptions -fcxx-exceptions
+
+          ESP_OBJCFLAGS = $(INC) -fobjc-arc -w
+
+          ESP_LDFLAGS = -Wl,-undefined,dynamic_lookup -Wl,-dead_strip_dylibs
+
+          include $(THEOS_MAKE_PATH)/library.mk
+          MK
+
+          echo ">> Makefile готов:"
+          head -n 12 Makefile
+
+      - name: Build
+        run: |
+          set -o pipefail
+          cd "$SRC"
+          export THEOS="$THEOS"
+          export PATH="/opt/homebrew/opt/make/libexec/gnubin:$PATH"
+          make clean >/dev/null 2>&1 || true
+          make -j"$(sysctl -n hw.ncpu)" 2>&1 | tee /tmp/build.log
+
+      - name: Show errors
+        if: failure()
+        run: |
+          {
+            echo "### Ошибки сборки"
+            echo ""
+            echo '```'
+            grep -nE "error:|fatal error:|Error [0-9]" /tmp/build.log | head -n 40 || echo "строк error: нет — смотри полный лог в артефакте build-log"
+            echo '```'
+          } >> $GITHUB_STEP_SUMMARY
+          grep -nE "error:|fatal error:" /tmp/build.log | head -n 40 || true
+
+      - name: Save build log
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: build-log
+          path: /tmp/build.log
+          if-no-files-found: ignore
+
+      - name: Collect dylib
+        run: |
+          set -e
+          cd "$SRC"
+          DYLIB=$(find .theos -type f -name "*.dylib" -exec ls -S {} + 2>/dev/null | head -n 1)
+          if [ -z "$DYLIB" ]; then
+            echo "::error::Сборка прошла, но .dylib не найден в .theos/"
+            find .theos -maxdepth 3 -type f | head -n 50
+            exit 1
+          fi
+          echo ">> built: $DYLIB"
+          cp "$DYLIB" "$GITHUB_WORKSPACE/ESP.dylib"
+          cd "$GITHUB_WORKSPACE"
+
+          install_name_tool -id "@executable_path/ESP.dylib" ESP.dylib || true
+          ldid -S ESP.dylib || true
+
+          echo "== file =="; file ESP.dylib
+          echo "== dependencies =="; otool -L ESP.dylib
+
+          if otool -L ESP.dylib | grep -qiE "substrate|ellekit|/var/jb|CydiaSubstrate"; then
+            echo "::error::В dylib попали зависимости джейлбрейка — на безджейлбрейке она не загрузится."
+            exit 1
+          fi
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ESP.dylib
+          path: ESP.dylib
+          if-no-files-found: error
+          retention-days: 30
