@@ -1,8 +1,11 @@
 
-name: Extract ZIP Files
+name: Extract ZIP Into Repository
 
 on:
   workflow_dispatch:
+
+permissions:
+  contents: write
 
 jobs:
   extract:
@@ -12,46 +15,42 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
         with:
-          lfs: true
+          token: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: Show repository files
-        run: |
-          echo "Repository contents:"
-          ls -la
-          echo "Searching for ZIP files..."
-
-          find . -type f -iname "*.zip" \
-            -not -path "./extracted/*"
-
-      - name: Extract all ZIP files
+      - name: Extract ZIP files
         shell: bash
         run: |
-          mkdir -p extracted
+          set -e
 
-          count=0
+          mapfile -d '' ZIP_FILES < <(
+            find . -type f -iname "*.zip" \
+              -not -path "./.git/*" -print0
+          )
 
-          while IFS= read -r -d '' file; do
-            echo "Extracting: $file"
-
-            folder="extracted/$(basename "${file%.*}")"
-            mkdir -p "$folder"
-
-            unzip -o "$file" -d "$folder"
-
-            count=$((count + 1))
-          done < <(find . -type f -iname "*.zip" \
-            -not -path "./extracted/*" -print0)
-
-          if [ "$count" -eq 0 ]; then
-            echo "ERROR: No ZIP files found!"
+          if [ ${#ZIP_FILES[@]} -eq 0 ]; then
+            echo "ZIP files not found!"
             exit 1
           fi
 
-          echo "Successfully extracted $count ZIP file(s)."
+          for ZIP in "${ZIP_FILES[@]}"; do
+            echo "Extracting: $ZIP"
+            unzip -o "$ZIP" -d .
+          done
 
-      - name: Upload extracted files
-        uses: actions/upload-artifact@v4
-        with:
-          name: extracted-files
-          path: extracted/
-          compression-level: 0
+          echo "Extraction completed!"
+
+      - name: Commit extracted files
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+          git add -A
+
+          if git diff --cached --quiet; then
+            echo "No changes to commit."
+            exit 0
+          fi
+
+          git commit -m "Extract ZIP files"
+
+          git push origin HEAD:${GITHUB_REF_NAME}
