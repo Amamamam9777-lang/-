@@ -1,9 +1,10 @@
 name: 1 - Unpack source zip
 
 # Что делает:
-#   берёт CHINESEVIP.zip из корня репозитория,
-#   распаковывает его в папку src/ (лишний верхний каталог срезается,
-#   .DS_Store и мусор от Windows выбрасываются),
+#   находит ЛЮБОЙ .zip в корне репозитория (имя может быть с пробелами,
+#   скобками, кириллицей — например "CHINESEVIP (2).zip"),
+#   распаковывает его в папку src/ (общий верхний каталог срезается,
+#   .DS_Store / __MACOSX / мусор от Windows выбрасываются),
 #   коммитит результат обратно в репозиторий.
 #
 # После этого автоматически стартует "2 - Build ESP.dylib".
@@ -29,19 +30,19 @@ jobs:
       - name: Extract zip into src/
         run: |
           set -e
-          ZIPS=$(ls -1 *.zip 2>/dev/null || true)
-          if [ -z "$ZIPS" ]; then
-            echo "::error::В корне репозитория нет .zip. Загрузи архив с исходниками (Add file -> Upload files)."
-            exit 1
-          fi
 
           rm -rf src
           mkdir -p src
 
-          python3 - $ZIPS <<'PY'
-          import os, shutil, sys, zipfile
+          # Имена архивов НЕ передаются через шелл: python сам находит *.zip.
+          # Раньше было `python3 - $ZIPS` и файл "CHINESEVIP (2).zip"
+          # разваливался на два аргумента -> FileNotFoundError: 'CHINESEVIP'.
+          python3 - <<'PY'
+          import os, shutil, sys, zipfile, pathlib
 
-          out = "src"
+          OUT = "src"
+          JUNK_NAMES = {".DS_Store", "Thumbs.db", "desktop.ini", "__MACOSX"}
+          JUNK_SUFFIX = (".Identifier",)
 
           def real_name(info):
               n = info.filename
@@ -53,43 +54,84 @@ jobs:
                       pass
               return n.replace("\\", "/")
 
-          junk = (".DS_Store", "Zone.Identifier", "Thumbs.db", "desktop.ini")
-          total = 0
+          zips = sorted(p for p in pathlib.Path(".").glob("*.zip") if p.is_file())
+          if not zips:
+              print("::error::В корне репозитория нет .zip. Загрузи архив с исходниками (Add file -> Upload files).")
+              sys.exit(1)
 
-          for zp in sys.argv[1:]:
+          print("archives found:")
+          for p in zips:
+              print("  - %s (%d bytes)" % (p.name, p.stat().st_size))
+
+          total = 0
+          for zp in zips:
               with zipfile.ZipFile(zp) as z:
-                  infos = z.infolist()
-                  roots = {real_name(i).split("/")[0] for i in infos if real_name(i).strip()}
-                  strip = roots.pop() if len(roots) == 1 else ""
-                  print(f"{zp}: common root = {strip!r}")
-                  for info in infos:
-                      name = real_name(info)
+                  infos = [i for i in z.infolist() if real_name(i).strip()]
+                  pairs = [(i, real_name(i)) for i in infos]
+                  names = [n for _, n in pairs]
+
+                  roots = {n.split("/")[0] for n in names}
+                  strip = ""
+                  if len(roots) == 1:
+                      root = next(iter(roots))
+                      # срезаем только если ВСЁ лежит внутри этого каталога
+                      if all(n == root or n.startswith(root + "/") for n in names):
+                          strip = root
+
+                  print("%s: entries=%d, common root=%r" % (zp.name, len(infos), strip))
+
+                  for info, name in pairs:
                       if strip:
-                          if not name.startswith(strip + "/"):
+                          if name == strip:
                               continue
                           name = name[len(strip) + 1:]
-                      if not name or name.endswith("/"):
+
+                      parts = [p for p in name.split("/") if p not in ("", ".")]
+                      if not parts or name.endswith("/"):
                           continue
-                      if any(j in os.path.basename(name) for j in junk):
+                      if any(p == ".." for p in parts):
+                          print("::warning::пропускаю небезопасный путь: %s" % name)
                           continue
-                      dest = os.path.join(out, name)
-                      os.makedirs(os.path.dirname(dest) or out, exist_ok=True)
-                      with z.open(info) as s, open(dest, "wb") as d:
-                          shutil.copyfileobj(s, d)
+                      if any(p in JUNK_NAMES or p.endswith(JUNK_SUFFIX) for p in parts):
+                          continue
+
+                      dest = os.path.join(OUT, *parts)
+                      os.makedirs(os.path.dirname(dest), exist_ok=True)
+                      with z.open(info) as src, open(dest, "wb") as dst:
+                          shutil.copyfileobj(src, dst)
+
+                      # сохраняем executable-бит (Dobby и подобное)
+                      mode = (info.external_attr >> 16) & 0o777
+                      if mode:
+                          try:
+                              os.chmod(dest, mode | 0o600)
+                          except Exception:
+                              pass
+
                       total += 1
 
-          print(f"extracted {total} files")
+          # итоговая проверка: исходники на месте
+          mm = sorted(str(p) for p in pathlib.Path(OUT).rglob("*.mm"))
+          if not mm:
+              print("::error::В src/ нет ни одного .mm — архив не содержит исходников (菜单.mm).")
+              sys.exit(1)
+
+          print("extracted %d files" % total)
+          print("headers/sources found: %d .mm" % len(mm))
+          for p in mm[:20]:
+              print("  %s" % p)
           PY
 
-          echo "### src/ после распаковки" >> $GITHUB_STEP_SUMMARY
-          echo '```' >> $GITHUB_STEP_SUMMARY
-          ls -la src | head -n 30 >> $GITHUB_STEP_SUMMARY
-          echo '```' >> $GITHUB_STEP_SUMMARY
-
-          test -n "$(ls -1 src/*.mm 2>/dev/null)" || {
-            echo "::error::В src/ нет ни одного .mm — проверь, что архив содержит 菜单.mm."
-            exit 1
-          }
+          {
+            echo "### Распаковка архива"
+            echo ""
+            echo '```'
+            ls -la src | head -n 40
+            echo '...'
+            echo "всего файлов: $(find src -type f | wc -l)"
+            echo "файлов .mm:   $(find src -type f -name '*.mm' | wc -l)"
+            echo '```'
+          } >> $GITHUB_STEP_SUMMARY
 
       - name: Commit extracted sources
         run: |
