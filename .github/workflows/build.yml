@@ -16,10 +16,12 @@ on:
     branches:
       - main
       - master
-      - build
 
-# уникальная группа на каждый прогон => GitHub не может отменить
-# этот прогон из-за другого запуска того же workflow
+# ВАЖНО (фикс v3): pull_request отключён намеренно.
+# Если workflow висит на pull_request — при пуше в ветку с открытым PR
+# GitHub поднимает сразу два прогона (push + pull_request), и при общей
+# группе concurrency один из них убивается в очереди: "Cancelled after 0s",
+# ни одного шага не выполняется. Здесь группа уникальна на прогон.
 concurrency:
   group: esp-build-${{ github.run_id }}
   cancel-in-progress: false
@@ -33,14 +35,47 @@ env:
   SDK_NAME: iPhoneOS16.5.sdk
 
 jobs:
+  # Быстрый джоб на ubuntu. Стартует за секунды и печатает контекст запуска.
+  # Если он зелёный, а build "Cancelled after 0s" — значит Actions живы,
+  # а проблема в macOS-раннере/минутах, и это сразу видно.
+  ping:
+    name: ping
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Context
+        run: |
+          echo "event:     $GITHUB_EVENT_NAME"
+          echo "ref:       $GITHUB_REF"
+          echo "sha:       $GITHUB_SHA"
+          echo "repo:      $GITHUB_REPOSITORY"
+          echo "workflow:  $GITHUB_WORKFLOW"
+          echo "actor:     $GITHUB_ACTOR"
+          echo "run_id:    $GITHUB_RUN_ID"
+          echo "attempt:   $GITHUB_RUN_ATTEMPT"
+          if [ "$GITHUB_EVENT_NAME" = "pull_request" ] || [ "$GITHUB_EVENT_NAME" = "pull_request_target" ]; then
+            echo "::error::Запущено из pull request. Сборку нужно запускать из main через Run workflow."
+            exit 1
+          fi
+          echo "ubuntu-раннер отработал => очередь Actions жива"
+          echo ">> .github/workflows:"
+          ls -1 .github/workflows 2>/dev/null || echo "нет папки"
+          echo ">> zip в корне:"
+          ls -1 *.zip 2>/dev/null || echo "ни одного .zip в корне"
+
   build:
     name: build
+    needs: ping
     runs-on: macos-14
     timeout-minutes: 60
 
     steps:
       - name: Preflight
         run: |
+          echo ">> event: $GITHUB_EVENT_NAME  ref: $GITHUB_REF  sha: $GITHUB_SHA"
           echo ">> runner: $(uname -a)"
           sw_vers
           echo ">> xcode:"; xcodebuild -version
@@ -136,7 +171,7 @@ jobs:
           PY
 
           echo ">> итог:"
-          find "$SRC" -type f | wc -l
+          find src -type f | wc -l
 
       - name: Install tools (ldid, GNU make)
         run: |
