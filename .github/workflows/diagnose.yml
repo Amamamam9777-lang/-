@@ -1,0 +1,35 @@
+name: 0 - Diagnose Actions
+
+# Быстрая проверка: работают ли вообще Actions в этом репозитории.
+# Занимает ~15 секунд на ubuntu — macOS-минуты не тратятся.
+# Запуск: Actions -> "0 - Diagnose Actions" -> Run workflow.
+
+on:
+  workflow_dispatch:
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Repo info
+        run: |
+          echo "repo:   $GITHUB_REPOSITORY"
+          echo "ref:    $GITHUB_REF"
+          echo "event:  $GITHUB_EVENT_NAME"
+          echo "actor:  $GITHUB_ACTOR"
+          echo "private/vypusk: см. Settings -> General"
+          echo ">> файлы в корне:"
+          ls -la
+          echo ">> workflows:"
+          ls -la .github/workflows || true
+          echo ">> zip в корне:"
+          ls -la *.zip 2>/dev/null || echo "нет ни одного .zip в корне"
+          echo ">> src/:"
+          if [ -d src ]; then find src -type f | wc -l; else echo "папки src нет"; fi
+
+      - name: macOS runner availability
+        run: echo "ubuntu-раннер отработал => Actions в репозитории включены и работают"
