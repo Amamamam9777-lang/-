@@ -1,30 +1,53 @@
 
-name: Unzip ZIP Archive
+name: Extract ZIP Files
 
 on:
   workflow_dispatch:
 
 jobs:
-  unzip:
+  extract:
     runs-on: ubuntu-latest
 
     steps:
-      - name: Download repository
+      - name: Checkout repository
         uses: actions/checkout@v4
+        with:
+          lfs: true
 
-      - name: Find and extract ZIP
+      - name: Show repository files
+        run: |
+          echo "Repository contents:"
+          ls -la
+          echo "Searching for ZIP files..."
+
+          find . -type f -iname "*.zip" \
+            -not -path "./extracted/*"
+
+      - name: Extract all ZIP files
+        shell: bash
         run: |
           mkdir -p extracted
 
-          ZIP_FILE=$(find . -maxdepth 2 -name "*.zip" | head -n 1)
+          count=0
 
-          if [ -z "$ZIP_FILE" ]; then
-            echo "ZIP file not found!"
+          while IFS= read -r -d '' file; do
+            echo "Extracting: $file"
+
+            folder="extracted/$(basename "${file%.*}")"
+            mkdir -p "$folder"
+
+            unzip -o "$file" -d "$folder"
+
+            count=$((count + 1))
+          done < <(find . -type f -iname "*.zip" \
+            -not -path "./extracted/*" -print0)
+
+          if [ "$count" -eq 0 ]; then
+            echo "ERROR: No ZIP files found!"
             exit 1
           fi
 
-          echo "Extracting: $ZIP_FILE"
-          unzip -o "$ZIP_FILE" -d extracted/
+          echo "Successfully extracted $count ZIP file(s)."
 
       - name: Upload extracted files
         uses: actions/upload-artifact@v4
